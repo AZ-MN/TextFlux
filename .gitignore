@@ -1,0 +1,13 @@
+# 核心：忽略所有目录下的node_modules（全局匹配）
+node_modules/
+# 忽略npm/yarn缓存和日志
+.npm/
+yarn-error.log
+package-lock.json.bak
+# 忽略VS Code配置（可选）
+.vscode/
+# 忽略环境变量文件（可选）
+.env
+.env.local
+# 忽略日志文件（可选）
+*.log

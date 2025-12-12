@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+python-multipart
+pandas
+openpyxl
+xlrd
+markdown
+markdownify
+python-docx
+beautifulsoup4
+fpdf
+EbookLib
+tabulate
+mammoth
+xhtml2pdf
