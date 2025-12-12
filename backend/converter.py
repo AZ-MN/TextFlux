@@ -11,15 +11,52 @@ from fpdf import FPDF
 import ebooklib
 from ebooklib import epub
 import mammoth
-from xhtml2pdf import pisa
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
 import logging
 import pathlib
+import base64
+import mimetypes
+from urllib.parse import unquote
+import re
+import io
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# =============================================================================
+# FONT REGISTRATION FOR PDF CHINESE SUPPORT (ReportLab)
+# =============================================================================
+def _register_chinese_fonts():
+    """Register Chinese fonts with ReportLab."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    
+    font_paths = [
+        os.path.join(os.path.dirname(__file__), 'fonts', 'simhei.ttf'),
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+    ]
+    
+    font_path = None
+    for path in font_paths:
+        if os.path.exists(path):
+            font_path = path
+            break
+    
+    if not font_path:
+        logger.warning("No Chinese font found")
+        return None
+    
+    try:
+        pdfmetrics.registerFont(TTFont('ChineseFont', font_path))
+        logger.info(f"Registered Chinese font: {font_path}")
+        return 'ChineseFont'
+    except Exception as e:
+        logger.warning(f"Failed to register Chinese font: {e}")
+        return None
+
+_chinese_font_name = _register_chinese_fonts()
 
 class Format(str, Enum):
     MD = "md"
@@ -154,6 +191,23 @@ class Converter:
                     # Write content
                     with open(item_abs_path, 'wb') as f:
                         f.write(item.get_content())
+                
+                # Extract CSS styles from EPUB
+                epub_css = ""
+                for item in book.get_items():
+                    if item.get_type() == ebooklib.ITEM_STYLE:
+                        try:
+                            css_content = item.get_content().decode('utf-8', errors='ignore')
+                            # Remove font-family declarations to let our font take over
+                            import re
+                            css_content = re.sub(r'font-family\s*:[^;]+;?', '', css_content)
+                            epub_css += css_content + "\n"
+                        except:
+                            pass
+                
+                if epub_css:
+                    html_content = f"<style>\n{epub_css}\n</style>\n"
+                    logger.info("Extracted CSS styles from EPUB")
 
                 # Iterate through items in spine order to maintain correct reading order
                 for item_id in book.spine:
@@ -180,8 +234,8 @@ class Converter:
                                 real_path = os.path.join(temp_dir, abs_path_in_epub)
                                 
                                 # Update src to absolute path for xhtml2pdf
-                                # Use absolute path with forward slashes for compatibility
-                                img['src'] = real_path.replace('\\', '/')
+                                # Use file URI to avoid ambiguity on Windows
+                                img['src'] = pathlib.Path(real_path).as_uri()
 
                         body = soup_item.find('body')
                         if body:
@@ -193,6 +247,56 @@ class Converter:
                 raise ConversionError(f"Unsupported document input: {input_ext}")
 
             # Step 2: From Intermediate (HTML) to Target
+            
+            # Common step: Embed images as Base64 for HTML and PDF outputs
+            # This ensures images work even if temp files are deleted or paths are tricky
+            if output_ext in ['html', 'htm', 'pdf']:
+                soup_embed = BeautifulSoup(html_content, 'html.parser')
+                for img in soup_embed.find_all('img'):
+                    src = img.get('src')
+                    if src:
+                        local_path = None
+                        # Handle file:// URIs if present
+                        if src.startswith('file:///'):
+                            path_part = src[8:]
+                            # Unquote URL-encoded characters (e.g. %20 -> space)
+                            path_part = unquote(path_part)
+                            if os.name == 'nt':
+                                path_part = path_part.replace('/', '\\')
+                            local_path = path_part
+                            logger.info(f"Processing file URI: {src} -> {local_path}")
+                        # Handle absolute paths
+                        elif os.path.isabs(src) or os.path.exists(src):
+                            local_path = src
+                            logger.info(f"Processing absolute path: {src}")
+                        # Handle relative paths (relative to temp_dir)
+                        elif temp_dir:
+                            potential_path = os.path.join(temp_dir, src.replace('/', os.sep))
+                            if os.path.exists(potential_path):
+                                local_path = potential_path
+                                logger.info(f"Processing relative path: {src} -> {local_path}")
+                        
+                        if local_path:
+                            if os.path.exists(local_path):
+                                try:
+                                    mime_type, _ = mimetypes.guess_type(local_path)
+                                    if not mime_type:
+                                        mime_type = 'image/jpeg'
+                                    
+                                    with open(local_path, "rb") as img_f:
+                                        img_b64 = base64.b64encode(img_f.read()).decode('utf-8')
+                                        img['src'] = f"data:{mime_type};base64,{img_b64}"
+                                    logger.info(f"Successfully embedded image: {local_path}")
+                                except Exception as e:
+                                    logger.warning(f"Failed to embed image {local_path}: {e}")
+                            else:
+                                logger.warning(f"Image file not found: {local_path}")
+                        else:
+                            logger.warning(f"Could not resolve image path: {src}")
+                
+                # Update html_content with embedded images
+                html_content = str(soup_embed)
+
             if output_ext in ['html', 'htm']:
                 with open(output_path, 'w', encoding='utf-8') as f:
                     f.write(html_content)
@@ -217,108 +321,152 @@ class Converter:
                     doc.add_paragraph(soup.get_text())
                 doc.save(output_path)
             elif output_ext == 'pdf':
-                # Use xhtml2pdf for better HTML to PDF conversion (supports CSS, images)
+                # Use ReportLab Platypus for PDF generation
+                # This has good CJK support with proper text wrapping
+                from reportlab.lib.pagesizes import A4
+                from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+                from reportlab.lib.units import cm
+                from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as RLImage
+                from reportlab.lib.enums import TA_JUSTIFY, TA_LEFT
                 
-                windows_font_dir = os.path.join(os.environ.get('WINDIR', 'C:\\Windows'), 'Fonts')
-                # Try multiple common Chinese fonts
-                possible_fonts = ['simhei.ttf', 'simfang.ttf', 'simkai.ttf', 'msyh.ttf']
-                font_path = None
-                
-                for font_name in possible_fonts:
-                    src_path = os.path.join(windows_font_dir, font_name)
-                    if os.path.exists(src_path):
-                        # Copy font to temp dir to avoid permission issues and ensure access
-                        try:
-                            # Use a local fonts directory instead of temp to avoid permission issues
-                            local_font_dir = os.path.join(os.path.dirname(__file__), 'fonts')
-                            os.makedirs(local_font_dir, exist_ok=True)
-                            dest_path = os.path.join(local_font_dir, font_name)
-                            
-                            # Only copy if not exists or size differs (simple cache)
-                            if not os.path.exists(dest_path) or os.path.getsize(src_path) != os.path.getsize(dest_path):
-                                shutil.copy2(src_path, dest_path)
-                            font_path = dest_path
-                            logger.info(f"Using font: {font_path}")
-                            break
-                        except Exception as e:
-                            logger.warning(f"Failed to copy font {font_name}: {e}")
-                            # Fallback to source path
-                            font_path = src_path
-                            break
-                
-                font_css = ""
-                if font_path:
-                    try:
-                        # Use a simple filename in CSS and resolve it via link_callback
-                        # This is the most robust way to handle fonts in xhtml2pdf on Windows
-                        font_filename = os.path.basename(font_path)
-                        
-                        font_css = f"""
-                            @font-face {{
-                                font-family: 'ChineseFont';
-                                src: url('{font_filename}');
-                            }}
-                            html, body, div, p, span, h1, h2, h3, h4, h5, h6, li, td, th, a {{
-                                font-family: 'ChineseFont', sans-serif;
-                            }}
-                        """
-                        logger.info(f"Configured CSS for font: {font_filename}")
-                    except Exception as e:
-                        logger.error(f"Failed to configure font {font_path}: {e}")
-
-                else:
-                    logger.warning("No suitable Chinese font found. PDF may contain garbled text.")
-                
-                # Clean up HTML to ensure our font is used and remove conflicting styles
+                # Parse HTML
                 soup_pdf = BeautifulSoup(html_content, 'html.parser')
-                for tag in soup_pdf.find_all(True):
-                    if tag.has_attr('style'):
-                        styles = tag['style'].split(';')
-                        # Remove font-family to let our CSS take precedence
-                        new_styles = [s for s in styles if 'font-family' not in s.lower()]
-                        tag['style'] = ';'.join(new_styles)
                 
-                html_content_clean = str(soup_pdf)
-
-                full_html = f"""
-                <html>
-                <head>
-                    <meta charset="utf-8">
-                    <style>
-                        {font_css}
-                        img {{ max-width: 100%; height: auto; }}
-                        body {{ font-size: 12pt; }}
-                    </style>
-                </head>
-                <body>
-                    {html_content_clean}
-                </body>
-                </html>
-                """
+                # Create PDF document
+                pdf_doc = SimpleDocTemplate(
+                    output_path,
+                    pagesize=A4,
+                    rightMargin=2*cm,
+                    leftMargin=2*cm,
+                    topMargin=2*cm,
+                    bottomMargin=2*cm
+                )
                 
-                def link_callback(uri, rel):
-                    # Handle font loading
-                    if font_path and os.path.basename(font_path) in uri:
-                        return pathlib.Path(font_path).as_uri()
-                    
-                    # Handle absolute paths (images)
-                    # If uri is already a file:// URI, xhtml2pdf might have parsed it.
-                    # But if it's a Windows path, we need to convert it to URI.
-                    if os.path.exists(uri):
-                        return pathlib.Path(uri).as_uri()
-                        
-                    return uri
+                # Setup styles
+                styles = getSampleStyleSheet()
                 
-                with open(output_path, "wb") as pdf_file:
-                    pisa_status = pisa.CreatePDF(
-                        full_html, 
-                        dest=pdf_file,
-                        encoding='utf-8',
-                        link_callback=link_callback
-                    )
-                    
-                if pisa_status.err:
-                    raise ConversionError("PDF generation failed")
+                # Font to use
+                font_name = _chinese_font_name if _chinese_font_name else 'Helvetica'
+                
+                # Create custom styles with Chinese font
+                normal_style = ParagraphStyle(
+                    'ChineseNormal',
+                    parent=styles['Normal'],
+                    fontName=font_name,
+                    fontSize=12,
+                    leading=20,
+                    alignment=TA_JUSTIFY,
+                    wordWrap='CJK',  # Enable CJK word wrapping
+                )
+                
+                heading1_style = ParagraphStyle(
+                    'ChineseH1',
+                    parent=styles['Heading1'],
+                    fontName=font_name,
+                    fontSize=18,
+                    leading=24,
+                    spaceAfter=12,
+                    wordWrap='CJK',
+                )
+                
+                heading2_style = ParagraphStyle(
+                    'ChineseH2',
+                    parent=styles['Heading2'],
+                    fontName=font_name,
+                    fontSize=16,
+                    leading=22,
+                    spaceAfter=10,
+                    wordWrap='CJK',
+                )
+                
+                heading3_style = ParagraphStyle(
+                    'ChineseH3',
+                    parent=styles['Heading3'],
+                    fontName=font_name,
+                    fontSize=14,
+                    leading=20,
+                    spaceAfter=8,
+                    wordWrap='CJK',
+                )
+                
+                # Build story (content)
+                story = []
+                
+                # Process each element
+                for element in soup_pdf.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'div', 'img']):
+                    if element.name == 'img':
+                        # Handle images
+                        src = element.get('src', '')
+                        if src.startswith('data:'):
+                            # Base64 image
+                            try:
+                                # Extract base64 data
+                                header, data = src.split(',', 1)
+                                img_data = base64.b64decode(data)
+                                img_buffer = io.BytesIO(img_data)
+                                
+                                # Create ReportLab image
+                                img = RLImage(img_buffer)
+                                
+                                # Scale to fit page width
+                                max_width = A4[0] - 4*cm  # Page width minus margins
+                                max_height = A4[1] - 6*cm  # Leave room for text
+                                
+                                # Calculate scale
+                                if img.drawWidth > max_width:
+                                    scale = max_width / img.drawWidth
+                                    img.drawWidth = max_width
+                                    img.drawHeight *= scale
+                                
+                                if img.drawHeight > max_height:
+                                    scale = max_height / img.drawHeight
+                                    img.drawHeight = max_height
+                                    img.drawWidth *= scale
+                                
+                                story.append(img)
+                                story.append(Spacer(1, 0.5*cm))
+                            except Exception as e:
+                                logger.warning(f"Failed to process image: {e}")
+                    elif element.name == 'h1':
+                        text = element.get_text().strip()
+                        if text:
+                            story.append(Paragraph(text, heading1_style))
+                            story.append(Spacer(1, 0.3*cm))
+                    elif element.name == 'h2':
+                        text = element.get_text().strip()
+                        if text:
+                            story.append(Paragraph(text, heading2_style))
+                            story.append(Spacer(1, 0.2*cm))
+                    elif element.name in ['h3', 'h4', 'h5', 'h6']:
+                        text = element.get_text().strip()
+                        if text:
+                            story.append(Paragraph(text, heading3_style))
+                            story.append(Spacer(1, 0.2*cm))
+                    elif element.name in ['p', 'div']:
+                        text = element.get_text().strip()
+                        if text:
+                            # Escape special XML characters for ReportLab
+                            text = text.replace('&', '&amp;')
+                            text = text.replace('<', '&lt;')
+                            text = text.replace('>', '&gt;')
+                            story.append(Paragraph(text, normal_style))
+                            story.append(Spacer(1, 0.2*cm))
+                
+                # If no content found, try getting all text
+                if not story:
+                    text = soup_pdf.get_text().strip()
+                    if text:
+                        text = text.replace('&', '&amp;')
+                        text = text.replace('<', '&lt;')
+                        text = text.replace('>', '&gt;')
+                        story.append(Paragraph(text, normal_style))
+                
+                # Build PDF
+                if story:
+                    pdf_doc.build(story)
+                    logger.info("PDF generated successfully with ReportLab")
+                else:
+                    raise ConversionError("No content to convert to PDF")
                     
             elif output_ext == 'epub':
                 book = epub.EpubBook()
